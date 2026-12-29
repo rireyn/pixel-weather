@@ -6,10 +6,14 @@
 #include <gdk/x11/gdkx.h>
 #include <glib/gstdio.h>
 #include <gtk/gtk.h>
+#ifndef STREAM_ONLY
 #include <gtk4-layer-shell.h>
+#endif
 #include <json-glib/json-glib.h>
 #include <X11/Xatom.h>
 #include <math.h>
+#include <signal.h>
+#include <sys/prctl.h>
 #include <string.h>
 #include <time.h>
 #include <unistd.h>
@@ -44,10 +48,15 @@ static int utc_offset, day = -1; // day of year the forecast is for
 static gboolean have_data, fetching;
 static gint64 fetched, tried, sought;
 static char *wanted; // a city from the settings that has not been looked up yet
+static char *conf_override; // --stream: settings file to use instead of ~/.config/pixel-weather.conf
 static gboolean searching, lost; // lost: there is no such city
 
 static GtkWidget *win, *area;
+#ifdef STREAM_ONLY
+static gboolean can_layer(void) { return FALSE; }
+#else
 static gboolean can_layer(void) { return GDK_IS_WAYLAND_DISPLAY(gdk_display_get_default()) && gtk_layer_is_supported(); }
+#endif
 static double shown = 12, target = 12; // hour on screen, and the one it is moving to
 static gboolean hovering, dragging, carrying, moving, layered; // dragging: the hours; carrying: the whole widget
 // With layer-shell the window is only as big as the card, which keeps it cheap. But a window that moves under a drag shifts the
@@ -2410,8 +2419,8 @@ static void listen(GtkWidget *w, int where) { // which part takes the pointer; t
     cairo_region_destroy(region);
 }
 static void redraw(void) {
-    if (on_window) gtk_widget_queue_draw(area);
-    if (on_desk) gtk_widget_queue_draw(desk_area);
+    if (on_window && area) gtk_widget_queue_draw(area);
+    if (on_desk && desk_area) gtk_widget_queue_draw(desk_area);
 }
 
 static void blank(GtkSnapshot *s) { cairo_destroy(gtk_snapshot_append_cairo(s, &GRAPHENE_RECT_INIT(0, 0, 4, 4))); } // with no nodes at all GTK would leave the old picture up
@@ -2519,6 +2528,7 @@ static void settle(void) { // the card's place on the desk
     card_x = round(card_x * scale) / scale; card_y = round(card_y * scale) / scale; // whole screen pixels stay sharp
 }
 static void place_layer(void) {
+#ifndef STREAM_ONLY
     GtkWindow *w = GTK_WINDOW(win);
     double x = conf.margin, y = conf.margin, dw, dh;
     if (conf.placed) { desk_size(&dw, &dh); spot(dw, dh, &x, &y); }
@@ -2528,6 +2538,7 @@ static void place_layer(void) {
     gtk_layer_set_anchor(w, GTK_LAYER_SHELL_EDGE_BOTTOM, !conf.placed && at("bottom"));
     for (int e = 0; e < GTK_LAYER_SHELL_EDGE_ENTRY_NUMBER; e++)
         gtk_layer_set_margin(w, e, round(e == GTK_LAYER_SHELL_EDGE_LEFT || e == GTK_LAYER_SHELL_EDGE_RIGHT ? x : y));
+#endif
 }
 static guint handover, leaving;
 static gboolean lifted(gpointer d) { (void)d; handover = 0; on_window = FALSE; gtk_widget_queue_draw(area); return G_SOURCE_REMOVE; }
@@ -2563,7 +2574,7 @@ static gboolean frame(GtkWidget *w, GdkFrameClock *c, gpointer d) {
 }
 static void go(double hour) {
     target = hour;
-    if (moving || (target == shown && roll >= 1)) return;
+    if (!area || moving || (target == shown && roll >= 1)) return;
     moving = TRUE;
     last_frame = g_get_monotonic_time();
     gtk_widget_add_tick_callback(area, frame, NULL, NULL);
@@ -2576,7 +2587,10 @@ static gboolean idle_frame(gpointer d) {
     return G_SOURCE_REMOVE;
 }
 
-static char *conf_path(void) { return g_build_filename(g_get_user_config_dir(), "pixel-weather.conf", NULL); }
+static char *conf_path(void) {
+    if (conf_override) return g_strdup(conf_override);
+    return g_build_filename(g_get_user_config_dir(), "pixel-weather.conf", NULL);
+}
 static void point_at(double x) { go(CLAMP(round((x - CHART_X - 2) / CHART_STEP), 0, 23)); } // in layout units
 static void stay(void) { if (leaving) g_source_remove(leaving); leaving = 0; }
 static gboolean gone(gpointer d) {
@@ -2698,7 +2712,10 @@ static void drag_end(GtkGestureDrag *g, double dx, double dy, gpointer d) {
 }
 
 // ---------- forecast ----------
-static char *cache_path(void) { return g_build_filename(g_get_user_cache_dir(), "pixel-weather.json", NULL); }
+static char *cache_path(void) {
+    if (conf_override) return g_strconcat(conf_override, ".cache.json", NULL);
+    return g_build_filename(g_get_user_cache_dir(), "pixel-weather.json", NULL);
+}
 
 static double clock_of(const char *iso) { int h = 0, m = 0; const char *t = iso ? strchr(iso, 'T') : NULL; if (t) sscanf(t, "T%d:%d", &h, &m); return h + m / 60.0; }
 
@@ -2740,7 +2757,7 @@ static void refreshed(void) {
     if (!hovering && !dragging) go(hour_now());
     set_digits();
     if (roll < 1) go(target);
-    gtk_widget_queue_draw(area);
+    if (area) gtk_widget_queue_draw(area);
 }
 
 static void got_forecast(GObject *src, GAsyncResult *res, gpointer key) {
@@ -2891,7 +2908,7 @@ static void city_found(GObject *src, GAsyncResult *res, gpointer query) {
         int status = save_place(query, found);
         if (status == SAVED) { load_conf(); forecast++; fit(); fetch(); }
         else if (status == UNKNOWN) { lost = TRUE; forecast++; g_clear_pointer(&wanted, g_free); }
-        gtk_widget_queue_draw(area);
+        if (area) gtk_widget_queue_draw(area);
         if (desk_area) gtk_widget_queue_draw(desk_area);
     }
     g_free(found); g_free(query);
@@ -2957,6 +2974,7 @@ static gboolean place_later(gpointer d) { (void)d; place_x11(); return G_SOURCE_
 static void mapped(GtkWidget *w, gpointer d) { (void)w; (void)d; g_timeout_add(100, place_later, NULL); }
 
 static void fit(void) {
+    if (!win) return;
     double c = cell(), scale = 1;
     int w = ceil((W + 2 * pad) * c - .001), h = ceil((H + 2 * pad) * c - .001);
     GdkSurface *s = gtk_native_get_surface(GTK_NATIVE(win));
@@ -3012,6 +3030,7 @@ static void activate(GtkApplication *app, gpointer d) {
     gtk_window_set_child(GTK_WINDOW(win), area);
     layered = can_layer();
     if (!layered) gtk_window_set_resizable(GTK_WINDOW(win), FALSE);
+#ifndef STREAM_ONLY
     if (layered) {
         gtk_layer_init_for_window(GTK_WINDOW(win));
         gtk_layer_set_namespace(GTK_WINDOW(win), "pixel-weather");
@@ -3025,6 +3044,7 @@ static void activate(GtkApplication *app, gpointer d) {
         gtk_layer_set_layer(GTK_WINDOW(desk), GTK_LAYER_SHELL_LAYER_BOTTOM);
         for (int e = 0; e < GTK_LAYER_SHELL_EDGE_ENTRY_NUMBER; e++) gtk_layer_set_anchor(GTK_WINDOW(desk), e, TRUE);
     }
+#endif
     follow_pointer(area);
     if (desk) follow_pointer(desk_area);
     g_signal_connect(win, "realize", G_CALLBACK(realized), NULL);
@@ -3060,8 +3080,118 @@ static int preview(const char *file, double hour, int code) {
     return cairo_surface_write_to_png(s, file) != CAIRO_STATUS_SUCCESS;
 }
 
+// --stream CONF SCALE: headless frame streamer for the DeskCenter widget.
+// Prints "data:image/png;base64,..." lines, one per changed frame, so the
+// QML card can show the exact pixel-weather picture without a window.
+static cairo_status_t png_to_mem(void *closure, const unsigned char *data, unsigned int length) {
+    g_byte_array_append((GByteArray *)closure, data, length);
+    return CAIRO_STATUS_SUCCESS;
+}
+
+// Paint one streamed frame: pixel picture (crisp at >=2 px per layout unit,
+// averaged down below that like the upstream widget does at small sizes) plus
+// the text layer on top.
+static void stream_paint(cairo_t *cr, double P) {
+    if (P >= 2) {
+        cairo_scale(cr, P, P);
+        cairo_save(cr);
+        cairo_scale(cr, .5, .5);
+        paint_pixels(cr, sheet, sheet_w, sheet_w, sheet_h);
+        cairo_restore(cr);
+        cairo_translate(cr, pad, pad);
+    } else {
+        double z = P / 2.0;
+        view_w = (int)ceil(sheet_w * z - .001);
+        view_h = (int)ceil(sheet_h * z - .001);
+        shrink(0, view_h, z);
+        paint_pixels(cr, view, view_w, view_w, view_h);
+        cairo_scale(cr, P, P);
+        cairo_translate(cr, pad, pad);
+    }
+    paint_text(cr, shown);
+}
+
+static int stream_frames(double scale) {
+    prctl(PR_SET_PDEATHSIG, SIGTERM); // never outlive the shell that spawned us
+    load_conf();
+    forecast++;
+    have_data = FALSE;
+    char *path = cache_path(), *json = NULL;
+    if (conf.set && g_file_get_contents(path, &json, NULL, NULL)) parse(json);
+    g_free(path); g_free(json);
+    fetched = 0;
+    shown = target = hour_now();
+    set_digits();
+    fetch();
+    find_city();
+    int w = scale >= 2 ? (int)((W + 2 * pad) * scale)
+        : (int)ceil((FW + 2 * EDGE) * scale / 2.0),
+        h = scale >= 2 ? (int)((H + 2 * pad) * scale)
+        : (int)ceil((FH + 2 * EDGE) * scale / 2.0);
+    cairo_surface_t *surf = cairo_image_surface_create(CAIRO_FORMAT_ARGB32, w, h);
+    GByteArray *png = g_byte_array_new();
+    static guint32 prev[(FH + 2 * EDGE) * (FW + 2 * EDGE)];
+    gboolean have_prev = FALSE;
+    char last_text[160] = "";
+    gint64 last = g_get_monotonic_time();
+    gint64 next_emit = 0;
+    time_t last_sec = 0;
+    for (;;) {
+        while (g_main_context_iteration(NULL, FALSE)) {}
+        time_t sec = time(NULL);
+        if (sec != last_sec) { last_sec = sec; every_10s(NULL); }
+        gint64 t = g_get_monotonic_time();
+        double dt = MIN((t - last) / 1e6, .05);
+        last = t;
+        target = hour_now();
+        if (shown != target) {
+            shown += (target - shown) * (1 - exp(-dt * 8));
+            if (fabs(target - shown) < .01) shown = target;
+        }
+        if (roll < 1) roll = MIN(1, roll + dt / .35);
+        set_digits();
+        if (t < next_emit) {
+            gint64 rem = next_emit - t;
+            g_usleep(MIN(rem, 50000));
+            continue;
+        }
+        compose(shown, t / 1e6);
+        char text_key[160];
+        g_snprintf(text_key, sizeof text_key, "%d|%s|%d|%d|%s|%s",
+            (int)round(shown), digits, forecast, conf.set ? 1 : 0,
+            conf.name ? conf.name : "", lost ? "lost" : wanted ? wanted : "");
+        gboolean pixels_changed = !have_prev
+            || memcmp(prev, sheet, (size_t)sheet_w * sheet_h * 4) != 0;
+        if (pixels_changed || strcmp(text_key, last_text) != 0) {
+            cairo_t *cr = cairo_create(surf);
+            stream_paint(cr, scale);
+            cairo_destroy(cr);
+            g_byte_array_set_size(png, 0);
+            if (cairo_surface_write_to_png_stream(surf, png_to_mem, png) == CAIRO_STATUS_SUCCESS) {
+                char *b64 = g_base64_encode(png->data, png->len);
+                printf("data:image/png;base64,%s\n", b64);
+                fflush(stdout);
+                g_free(b64);
+            }
+            memcpy(prev, sheet, (size_t)sheet_w * sheet_h * 4);
+            have_prev = TRUE;
+            g_strlcpy(last_text, text_key, sizeof last_text);
+        }
+        Mood m = mood(CLAMP((int)round(shown), 0, 23));
+        gint64 interval = m.rain || m.snow ? MAX(WET_MS, 180) : MAX(CALM_MS, 300);
+        next_emit = t + interval * 1000;
+    }
+    return 0;
+}
+
 int main(int argc, char **argv) {
     build_digits();
+    if (argc >= 2 && !strcmp(argv[1], "--stream")) {
+        if (argc >= 3) conf_override = g_strdup(argv[2]);
+        double scale = argc >= 4 ? g_ascii_strtod(argv[3], NULL) : 2.0;
+        if (!(scale >= 1 && scale <= 4)) scale = 2.0;
+        return stream_frames(scale);
+    }
     if ((argc == 5 || argc == 6) && !strcmp(argv[1], "--preview")) { conf.scene = scene_named(argc == 6 ? argv[5] : NULL); set_scene(); return preview(argv[2], g_ascii_strtod(argv[3], NULL), atoi(argv[4])); }
     if (argc == 3 && !strcmp(argv[1], "--place")) { if (choose_place(argv[2])) return 1; }
     else if (argc > 1) { g_printerr("usage: pixel-weather [--place CITY] [--preview FILE HOUR WMO_CODE [coast|castle|rivendale|fuji|paris|san-francisco|da-nang]]\n"); return 2; }
