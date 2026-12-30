@@ -32,6 +32,11 @@
 #define CHART_Y 221
 #define FONT "Inter, SF Pro Text, Cantarell, Noto Sans, Sans"
 #define REFRESH (30 * 60) // seconds between forecasts
+// Open-Meteo model mix: the default (ECMWF) reads 3-4 C too cool in the
+// tropics while its cloud/rain codes match local forecasts best; ICON (DWD)
+// tracks the tropical temperature far better. One request returns both.
+#define WX_TEMP_MODEL "icon_seamless"
+#define WX_CODE_MODEL "ecmwf_ifs025"
 #define CALM_MS 125 // time between frames: water, clouds and stars
 #define WET_MS 80   // rain and snow need smoother motion
 
@@ -2719,6 +2724,13 @@ static char *cache_path(void) {
 
 static double clock_of(const char *iso) { int h = 0, m = 0; const char *t = iso ? strchr(iso, 'T') : NULL; if (t) sscanf(t, "T%d:%d", &h, &m); return h + m / 60.0; }
 
+static JsonArray *pick(JsonObject *o, const char *name, const char *model) {
+    char key[96];
+    g_snprintf(key, sizeof key, "%s_%s", name, model);
+    JsonArray *a = json_object_get_array_member(o, key);
+    return a ? a : json_object_get_array_member(o, name);
+}
+
 static gboolean parse(const char *json) {
     JsonParser *p = json_parser_new();
     gboolean ok = FALSE;
@@ -2728,8 +2740,8 @@ static gboolean parse(const char *json) {
     // the cache may be from another place
     if (fabs(json_object_get_double_member_with_default(o, "pw_lat", 999) - conf.lat) > .01 || fabs(json_object_get_double_member_with_default(o, "pw_lon", 999) - conf.lon) > .01) goto out;
     JsonObject *hr = json_object_get_object_member(o, "hourly"), *dl = json_object_get_object_member(o, "daily");
-    JsonArray *temp = json_object_get_array_member(hr, "temperature_2m"), *code = json_object_get_array_member(hr, "weather_code");
-    JsonArray *rise = json_object_get_array_member(dl, "sunrise"), *set = json_object_get_array_member(dl, "sunset"), *when = json_object_get_array_member(dl, "time");
+    JsonArray *temp = pick(hr, "temperature_2m", WX_TEMP_MODEL), *code = pick(hr, "weather_code", WX_CODE_MODEL);
+    JsonArray *rise = pick(dl, "sunrise", WX_TEMP_MODEL), *set = pick(dl, "sunset", WX_TEMP_MODEL), *when = json_object_get_array_member(dl, "time");
     if (!temp || !code || !rise || !set || !when || json_array_get_length(temp) < 24 || json_array_get_length(code) < 24 || !json_array_get_length(rise) || !json_array_get_length(set) || !json_array_get_length(when)) goto out;
     int off = json_object_get_int_member_with_default(o, "utc_offset_seconds", 0);
     time_t t = time(NULL) + off;
@@ -2785,7 +2797,7 @@ static void fetch(void) {
     if (!conf.set || fetching) return;
     char lat[G_ASCII_DTOSTR_BUF_SIZE], lon[G_ASCII_DTOSTR_BUF_SIZE];
     g_ascii_dtostr(lat, sizeof lat, conf.lat); g_ascii_dtostr(lon, sizeof lon, conf.lon);
-    char *url = g_strdup_printf("https://api.open-meteo.com/v1/forecast?latitude=%s&longitude=%s&hourly=temperature_2m,weather_code&daily=sunrise,sunset&timezone=auto&forecast_days=1", lat, lon);
+    char *url = g_strdup_printf("https://api.open-meteo.com/v1/forecast?latitude=%s&longitude=%s&hourly=temperature_2m,weather_code&daily=sunrise,sunset&timezone=auto&forecast_days=1&models=" WX_TEMP_MODEL "," WX_CODE_MODEL, lat, lon);
     GError *e = NULL;
     GSubprocess *p = curl(url, &e);
     tried = time(NULL);
